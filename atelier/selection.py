@@ -38,10 +38,8 @@ def chronological(times, names):
     return sorted(range(len(times)), key=lambda i: (times[i] if times[i] is not None else float("inf"), names[i]))
 
 
-def scenes(times, embeddings, gap=None, similarity=None):
+def scenes(times, embeddings):
     """Labels for photos already in chronological order."""
-    gap = SCENE_GAP if gap is None else gap
-    similarity = SCENE_SIMILARITY if similarity is None else similarity
     embeddings = np.asarray(embeddings, dtype=np.float64)
     labels = np.zeros(len(embeddings), dtype=int)
     if not len(embeddings):
@@ -49,9 +47,9 @@ def scenes(times, embeddings, gap=None, similarity=None):
     current, centroid = 0, embeddings[0].copy()
     for i in range(1, len(embeddings)):
         t0, t1 = times[i - 1], times[i]
-        far = t0 is None or t1 is None or t1 - t0 > gap
+        far = t0 is None or t1 is None or t1 - t0 > SCENE_GAP
         direction = centroid / max(np.linalg.norm(centroid), 1e-12)
-        if far or embeddings[i] @ direction < similarity:
+        if far or embeddings[i] @ direction < SCENE_SIMILARITY:
             current += 1
             centroid = embeddings[i].copy()
         else:

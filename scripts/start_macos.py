@@ -16,7 +16,7 @@ def validate_host():
         raise RuntimeError("Utilisez un Mac Apple Silicon et Python natif, sans Rosetta.")
     if int(platform.mac_ver()[0].split(".")[0]) < 15:
         raise RuntimeError("macOS 15 ou supérieur est nécessaire.")
-    if not (3, 12) <= sys.version_info[:2] <= (3, 14):
+    if not MIN_PYTHON <= sys.version_info[:2] <= MAX_PYTHON:
         raise RuntimeError("Installez Python 3.12, 3.13 ou 3.14 en suivant Installer depuis les sources dans README.md.")
 
 

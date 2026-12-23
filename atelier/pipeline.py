@@ -85,40 +85,12 @@ def _run_selection(store, identifier, payload, events, cancel):
         events.put({"type": "paused", "job": identifier})
         return
     # Publish the new setting, decisions and task state together, or not at all.
-    with store.atomic():
+    with store.db:
         store.db.executemany("UPDATE photos SET data=? WHERE id=? AND batch=?",
                              [(pack(row["data"]), row["id"], batch) for row in rows])
         store.db.execute("UPDATE batches SET selectivity=? WHERE id=?", (payload["selectivity"], batch))
         store.db.execute("UPDATE jobs SET state='done' WHERE id=?", (identifier,))
     events.put({"type": "done", "job": identifier, "total": len(rows)})
-
-
-def training_job(store, profile, rush, kept, name="Reportage"):
-    """Teach the profile with a sorted reportage: complete rush + delivered photos."""
-    return training_jobs(store, profile, [{"rush": rush, "kept": kept, "name": name}])
-
-
-def training_jobs(store, profile, reportages):
-    """One resumable task, separate matching per reportage, one final model fit."""
-    items, records, seen = [], [], set()
-    for reportage in reportages:
-        rush = list(dict.fromkeys(str(Path(p).resolve()) for p in reportage["rush"]))
-        kept = list(dict.fromkeys(str(Path(p).resolve()) for p in reportage["kept"]))
-        if not rush or not kept:
-            raise ValueError("Chaque reportage doit contenir un rush et des photos choisies.")
-        # Selected originals can also be in the rush. Keep both roles: removing
-        # them from the rush would turn their neighbours into false positives.
-        overlap = seen.intersection(rush)
-        if overlap:
-            raise ValueError("Les rushs ajoutés contiennent des fichiers communs. Ajoutez chaque reportage une seule fois.")
-        seen.update(rush)
-        identifier = uid()
-        records.append({"id": identifier, "name": reportage.get("name", "Reportage")})
-        items.extend({"reportage": identifier, "role": role, "path": p}
-                     for role, paths in (("rush", rush), ("kept", kept)) for p in paths)
-    if not records:
-        raise ValueError("Ajoutez au moins un reportage trié.")
-    return store.new_job(profile, "training", {"reportages": records, "items": items, "errors": [], "warnings": []})
 
 
 def training_update_job(store, profile, reportages, reference_groups=None):
@@ -146,8 +118,7 @@ def training_update_job(store, profile, reportages, reference_groups=None):
             items.extend({"reportage": identifier, "role": role, "path": path}
                          for role in ("rush", "kept") for path in paths[role])
     payload = {
-        "catalog": records, "reportages": [{"id": r["id"], "name": r["name"]} for r in records if r["id"] in selected],
-        "selected_reportages": selected, "removed_reportages": sorted(existing.keys() - identifiers),
+        "catalog": records, "selected_reportages": selected, "removed_reportages": sorted(existing.keys() - identifiers),
         "items": items, "errors": [], "warnings": [],
     }
     if reference_groups is not None:
@@ -219,36 +190,20 @@ def _save_training_photo(store, profile, reportage, item, photo, encoder_version
 
 
 def _finish_training(store, identifier, profile, payload, encoder_version):
-    if "selected_reportages" in payload:
-        selected = set(payload["selected_reportages"])
-        if payload.get("errors"):
-            raise ValueError("Certains fichiers sont illisibles : le profil précédent est conservé. Corrigez-les ou retirez les reportages concernés.")
-        rows = [r for r in store.training(profile) if r["reportage"] in selected]
-        if selected:
-            try:
-                model, warnings = learn(rows, encoder_version)
-            except ValueError as exc:
-                # A removal must never leave the removed examples in the model,
-                # even when the remaining set is too small to train on its own.
-                model = None
-                warnings = [str(exc), "Sélection par défaut utilisée jusqu’à l’ajout de reportages exploitables."]
-        else:
-            model, warnings = None, []
-        payload["warnings"] = warnings
-        payload["summary"] = {k: (model or {}).get(k, 0) for k in ("reportages", "photos", "kept")}
-        payload["summary"]["reference_groups"] = len(payload.get("selected_reference_groups", []))
-        store.complete_training(identifier, model, payload)
-        return
-
-    rows = store.training(profile, completed_only=True, include_job=identifier)
-    current = {r["id"] for r in payload["reportages"]}
-    if not any(row["reportage"] in current for row in rows):
-        raise ValueError("Aucun nouveau reportage complet exploitable. Vérifiez les fichiers indiqués en erreur.")
-    model, warnings = learn(rows, encoder_version)
-    if payload.get("errors"):
-        warnings.append("Les reportages contenant des fichiers illisibles ont été exclus de l’apprentissage.")
+    if payload["errors"]:
+        raise ValueError("Certains fichiers sont illisibles : le profil précédent est conservé. Corrigez-les ou retirez les reportages concernés.")
+    selected = set(payload["selected_reportages"])
+    model, warnings = None, []
+    if selected:
+        try:
+            model, warnings = learn([r for r in store.training(profile) if r["reportage"] in selected], encoder_version)
+        except ValueError as exc:
+            # A removal must never leave the removed examples in the model,
+            # even when the remaining set is too small to train on its own.
+            warnings = [str(exc), "Sélection par défaut utilisée jusqu’à l’ajout de reportages exploitables."]
     payload["warnings"] = warnings
-    payload["summary"] = {k: model.get(k) for k in ("reportages", "photos", "kept")}
+    payload["summary"] = {k: (model or {}).get(k, 0) for k in ("reportages", "photos", "kept")}
+    payload["summary"]["reference_groups"] = len(payload.get("selected_reference_groups", []))
     store.complete_training(identifier, model, payload)
 
 
@@ -377,6 +332,46 @@ def prepare_photo(path, encoder, training=False):
             "time": capture_time(path)}
 
 
+def _batch_snapshot(store, identifier, profile, payload, encoder):
+    """Frozen profile of the batch, created with the batch on the first run."""
+    if payload["batch"]:
+        snapshot = store.batch(payload["batch"])["snapshot"]
+        if snapshot["model"] != encoder.version:
+            raise ValueError("Ce lot nécessite la version du modèle utilisée à sa création.")
+        return snapshot
+    snapshot = store.snapshot(profile, encoder.version)
+    if any(r.get("model") != encoder.version for r in snapshot["references"]):
+        raise ValueError("Le modèle des références a changé. Réimportez les références dans un nouveau profil.")
+    batch_name = Path(payload["paths"][0]).parent.name if payload["paths"] else "Lot"
+    payload["batch"] = store.create_batch(profile, batch_name, snapshot, payload["selectivity"])
+    store.update_job(identifier, payload=payload)
+    return snapshot
+
+
+def _recover_photo(store, identifier, profile, payload, index):
+    """One recovery attempt; its result and the cursor are written together."""
+    path = payload["paths"][index]
+    output, error = None, None
+    try:
+        output = recover_one(path, payload["destination"])
+        payload["outputs"].append(output)
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        error = str(exc)
+        payload["errors"].append({"file": Path(path).name, "error": error})
+    with store.db:
+        store.db.execute("UPDATE quarantine SET output=COALESCE(?,output),error=? WHERE profile=? AND path=?",
+                         (output, error, profile, path))
+        store.db.execute("UPDATE jobs SET cursor=?,payload=? WHERE id=?", (index + 1, pack(payload), identifier))
+
+
+def _save_proxies(image, proxy):
+    """Private copies of an analysed photo: preview (fast PNG) and gallery thumbnail."""
+    image.save(proxy, compress_level=1)
+    thumb = image.copy()
+    thumb.thumbnail((240, 180))
+    thumb.save(proxy.with_suffix(".jpg"), quality=85)
+
+
 def run_job(root, identifier, events, cancel, encoder_factory=DinoEncoder, preparation_workers=None, load=None):
     """``preparation_workers`` None sizes the work to this computer and ``load``
     (a mode name or a shared index the interface may change while it runs)."""
@@ -415,19 +410,7 @@ def run_job(root, identifier, events, cancel, encoder_factory=DinoEncoder, prepa
                        else encoder_factory())
         else:
             encoder = None
-        snapshot = None
-        if kind == "analysis":
-            if not payload["batch"]:
-                snapshot = store.snapshot(profile, encoder.version)
-                if any(r.get("model") != encoder.version for r in snapshot["references"]):
-                    raise ValueError("Le modèle des références a changé. Réimportez les références dans un nouveau profil.")
-                batch_name = Path(payload["paths"][0]).parent.name if payload["paths"] else "Lot"
-                payload["batch"] = store.create_batch(profile, batch_name, snapshot, payload["selectivity"])
-                store.update_job(identifier, payload=payload)
-            else:
-                snapshot = store.batch(payload["batch"])["snapshot"]
-                if snapshot["model"] != encoder.version:
-                    raise ValueError("Ce lot nécessite la version du modèle utilisée à sa création.")
+        snapshot = _batch_snapshot(store, identifier, profile, payload, encoder) if kind == "analysis" else None
         items = payload["items"] if kind in ("export", "training") else payload["paths"]
         pending = {}
         moved = {entry["from"] for entry in payload.get("quarantined", [])}
@@ -508,19 +491,9 @@ def run_job(root, identifier, events, cancel, encoder_factory=DinoEncoder, prepa
                         "remaining_seconds": estimator.update(index, len(items))})
             try:
                 if kind == "recovery":
-                    output, error = None, None
-                    try:
-                        output = recover_one(item, payload["destination"])
-                        payload["outputs"].append(output)
-                    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
-                        error = str(exc)
-                        payload["errors"].append({"file": label, "error": error})
-                    with store.db:
-                        store.db.execute("UPDATE quarantine SET output=COALESCE(?,output),error=? WHERE profile=? AND path=?",
-                                         (output, error, profile, item))
-                        store.db.execute("UPDATE jobs SET cursor=?,payload=? WHERE id=?", (index + 1, pack(payload), identifier))
+                    _recover_photo(store, identifier, profile, payload, index)
                     continue
-                elif kind == "export":
+                if kind == "export":
                     payload["outputs"].append(export_one(item, payload["destination"]))
                 elif kind == "training":
                     reportage = item["reportage"]
@@ -540,16 +513,11 @@ def run_job(root, identifier, events, cancel, encoder_factory=DinoEncoder, prepa
                         source = item
                         try:
                             photo = prepared(index)
-                            image, stats, embedding = photo["image"], photo["features"], photo["embedding"]
+                            stats, embedding = photo["features"], photo["embedding"]
                             data = propose(stats, embedding, snapshot, payload["selectivity"])
                             data.update({"digest": photo["digest"], "features": stats, "embedding": embedding,
                                          "time": photo["time"]})
-                            proxy = store.private_dir(profile, "batches", batch_id) / f"{photo_id}.png"
-                            # Fast PNG compression: proxies are private caches.
-                            image.save(proxy, compress_level=1)
-                            thumb = image.copy()
-                            thumb.thumbnail((240, 180))
-                            thumb.save(proxy.with_suffix(".jpg"), quality=85)
+                            _save_proxies(photo["image"], store.private_dir(profile, "batches", batch_id) / f"{photo_id}.png")
                         except CorruptPhoto as exc:
                             target = set_aside(item, exc)
                             source = target or item

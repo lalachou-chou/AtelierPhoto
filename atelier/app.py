@@ -17,7 +17,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QAction, QColor, QIcon, QPalette, QPixmap
+from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -70,16 +70,20 @@ from .store import Store
 from .task_dialog import TaskDialog
 from .training_dialog import TrainingDialog
 from .workspace_ui import (
+    DECISIONS,
     PALETTES,
+    FrenchButtons,
     PhotoViewer,
     PrepareImport,
     PreviewLabel,
+    label,
     strength,
     stylesheet,
 )
 
 LABELS = {"keep": "Retenue", "review": "À vérifier", "reject": "Écartée", "error": "Erreur", "pending": "Tri en attente"}
 EMPTY_INDEX = QModelIndex()
+PANEL_SIZES = (225, 650, 360)
 FILTERS = [("Toutes les photos", None), ("Retenues", "keep"), ("À vérifier", "review"), ("Écartées", "reject"), ("Erreurs de lecture", "error")]
 
 
@@ -100,12 +104,29 @@ def quarantine_message(entries):
     return "\n".join(lines)
 
 
-def label(text, name=None):
-    widget = QLabel(text)
-    widget.setWordWrap(True)
-    if name:
-        widget.setObjectName(name)
-    return widget
+def finished_message(kind, payload):
+    """Status line of a completed task, or None when the generic one is enough."""
+    if kind == "training":
+        summary = payload.get("summary") or {}
+        message = "Exemples mis à jour · Sélection par défaut."
+        if summary.get("reportages"):
+            message = (f"Profil appris : {summary['photos']} photos dont {summary['kept']} retenues"
+                       f" ({summary['reportages']} reportage(s)).")
+        # Only worth saying when references (photos without their rush) were used.
+        count = summary.get("reference_groups")
+        if count:
+            plural = "s" if count > 1 else ""
+            message += (f" {count} groupe{plural} de références (photos sans rush) "
+                        f"utilisé{plural} pour les prochains imports.")
+        return message
+    if kind == "export":
+        return f"{len(payload['outputs'])} photos copiées dans {payload['destination']}"
+    if kind == "recovery":
+        return (f"Récupération terminée · {len(payload['outputs'])}/{len(payload['paths'])} copie(s) enregistrée(s) "
+                f"dans {payload['destination']}")
+    if kind == "selection":
+        return "Tri mis à jour · Choix manuels conservés · Validez à nouveau le lot avant l’export."
+    return None
 
 
 def button(text, callback, primary=False):
@@ -361,7 +382,7 @@ class Window(QMainWindow):
             self.split.addWidget(panel)
         self.panel_menu.addSeparator()
         self.panel_menu.addAction("Rétablir la disposition", self.reset_panels)
-        self.layout_sizes = [225, 650, 360]
+        self.layout_sizes = list(PANEL_SIZES)
         self.split.splitterMoved.connect(self.remember_sizes)
         outer.addWidget(self.split, 1)
         self.empty_panels = button("Rouvrir les panneaux", self.reset_panels)
@@ -441,13 +462,13 @@ class Window(QMainWindow):
         photo_controls.addWidget(self.reasons)
         decisions = QHBoxLayout()
         self.decision_buttons = []
-        for key, (title, status) in enumerate((("Retenir", "keep"), ("À vérifier", "review"), ("Écarter", "reject")), 1):
+        for key, (title, status, keys) in enumerate(DECISIONS, 1):
             b = button(f"{title} · {key}", lambda checked=False, s=status: self.decide(s))
             b.setCheckable(True)
             decisions.addWidget(b)
             self.decision_buttons.append(b)
             action = QAction(self)
-            action.setShortcut(str(key))
+            action.setShortcuts([QKeySequence(k) for k in keys])
             action.triggered.connect(lambda checked=False, s=status: self.decide(s))
             self.addAction(action)
         photo_controls.addLayout(decisions)
@@ -535,8 +556,8 @@ class Window(QMainWindow):
     @staticmethod
     def finish_dialog(dialog, layout):
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.button(QDialogButtonBox.StandardButton.Close).setText("Fermer")
         buttons.rejected.connect(dialog.reject)
+        layout.addStretch()
         layout.addWidget(buttons)
 
     def build_dialogs(self):
@@ -646,19 +667,22 @@ class Window(QMainWindow):
         any_visible = any(a.isChecked() for a in self.panel_actions)
         self.split.setVisible(any_visible)
         self.empty_panels.setVisible(not any_visible)
+        self.apply_panel_sizes()
+
+    def apply_panel_sizes(self):
         self.split.setSizes([w if a.isChecked() else 0 for w, a in zip(self.layout_sizes, self.panel_actions, strict=True)])
 
     def reset_panels(self):
-        self.layout_sizes = [225, 650, 360]
+        self.layout_sizes = list(PANEL_SIZES)
         for action in self.panel_actions:
             action.setChecked(True)
-        self.split.setSizes(self.layout_sizes)
+        self.apply_panel_sizes()
 
     def restore_panels(self):
         for i, action in enumerate(self.panel_actions):
             self.layout_sizes[i] = max(1, self.settings.value(f"panels/{i}/width", self.layout_sizes[i], type=int))
             action.setChecked(self.settings.value(f"panels/{i}/visible", True, type=bool))
-        self.split.setSizes([w if a.isChecked() else 0 for w, a in zip(self.layout_sizes, self.panel_actions, strict=True)])
+        self.apply_panel_sizes()
 
     def enlarge(self):
         if not self.current_photo or self.viewer is not None:
@@ -693,7 +717,8 @@ class Window(QMainWindow):
         self.viewer.display(self.pixmap, self.preview.text())
 
     def eventFilter(self, widget, event):
-        if widget is getattr(self, "preview", None) and event.type() == QEvent.Type.Resize:
+        # Installed on the preview only.
+        if event.type() == QEvent.Type.Resize:
             self.scale_preview()
         return super().eventFilter(widget, event)
 
@@ -838,7 +863,7 @@ class Window(QMainWindow):
         result = QMessageBox.question(self, "Supprimer le profil", message, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
         if result == QMessageBox.StandardButton.Yes:
             try:
-                self.store.wipe(self.profile(), delete=True)
+                self.store.delete_profile(self.profile())
                 self.reload_profiles()
             except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
                 self.error(exc)
@@ -1019,7 +1044,7 @@ class Window(QMainWindow):
         self.large_button.setEnabled(readable)
         self.variants_button.setEnabled(bool(d.get("group")))
         self.prefer_button.setEnabled(editable and bool(self.group_filter))
-        for status, b in zip(("keep", "review", "reject"), self.decision_buttons, strict=True):
+        for (_, status, _), b in zip(DECISIONS, self.decision_buttons, strict=True):
             b.setEnabled(editable)
             b.setChecked(status == selection_status(d))
         self.photo_title.setText(Path(self.current_photo["path"]).name)
@@ -1161,7 +1186,6 @@ class Window(QMainWindow):
 
         folder_row.addWidget(button("Parcourir…", browse))
         controls = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        controls.button(QDialogButtonBox.StandardButton.Cancel).setText("Annuler")
         controls.rejected.connect(dialog.reject)
         controls.addButton(confirm, QDialogButtonBox.ButtonRole.AcceptRole)
         controls.accepted.connect(dialog.accept)
@@ -1239,7 +1263,7 @@ class Window(QMainWindow):
                     and j["batch"] == self.current_batch and j["state"] in ("paused", "failed")), None)
         self.cancel_button.setText("Reprendre l’export" if job else "Suspendre")
         self.cancel_button.setEnabled(job is not None)
-        self.cancel_button.setToolTip("Reprend au prochain fichier, dans le même dossier et au même format." if job else "")
+        self.cancel_button.setToolTip("Reprend au prochain fichier, dans le même dossier." if job else "")
         if job:
             self.resumable_export = job["id"]
             job = self.store.job(job["id"])
@@ -1317,88 +1341,75 @@ class Window(QMainWindow):
                 return
 
     def poll(self):
-        if self.process is not None:
-            try:
-                while True:
-                    event = self.events.get_nowait()
-                    if event["type"] == "progress":
-                        self.progress.setRange(0, event["total"])
-                        self.progress.setValue(event["current"])
-                        if not self.cancel_event.is_set():
-                            estimate = remaining_time_text(event.get("remaining_seconds"))
-                            self.progress_label.setText(f"{event['current']} / {event['total']} · {event['label']}"
-                                                        + (f" · {estimate}" if estimate else ""))
-                    elif event["type"] == "phase":
-                        self.progress.setRange(0, 0)
-                        if not self.cancel_event.is_set():
-                            self.progress_label.setText(event["label"] + " · Durée restante non estimable")
-            except queue.Empty:
-                pass
-            if not self.process.is_alive():
-                self.import_notice.hide()
-                self.notice_timer.stop()
-                self.process.join()
-                self.process.close()
-                self.process = None
-                job = self.store.job(self.active_job)
-                if job["state"] == "running":
-                    self.store.update_job(self.active_job, state="failed", error="Le processus a été interrompu ; la tâche peut être reprise.")
-                    job = self.store.job(self.active_job)
-                for widget in self.mutators:
-                    widget.setEnabled(True)
-                self.gallery.setAcceptDrops(True)
-                self.gallery.viewport().setAcceptDrops(True)
-                self.cancel_button.setEnabled(False)
-                self.progress.setRange(0, 100)
-                self.progress.setValue(100 if job["state"] == "done" else 0)
-                self.progress_label.setText({"done": "Traitement terminé", "paused": "Tâche suspendue · reprise disponible", "failed": "Traitement interrompu · reprise disponible"}.get(job["state"], job["state"]))
-                selected_batch = job["payload"]["batch"] if job["kind"] == "selection" else self.current_batch
-                self.reload_profiles()
-                if job["kind"] in ("export", "selection", "recovery"):
-                    self.select_batch(selected_batch)
-                self.update_export_control()
-                if job["error"]:
-                    self.error(job["error"])
-                if job["payload"].get("errors"):
-                    self.error("Certains fichiers n’ont pas été traités :\n" + "\n".join(f"{e['file']} : {e['error']}" for e in job["payload"]["errors"][:12]))
-                if job["payload"].get("quarantined"):
-                    QMessageBox.information(self, APP_NAME, quarantine_message(job["payload"]["quarantined"]))
-                if job["kind"] == "training" and job["state"] == "done":
-                    summary = job["payload"].get("summary") or {}
-                    message = (f"Profil appris : {summary.get('photos')} photos dont {summary.get('kept')} retenues"
-                               f" ({summary.get('reportages')} reportage(s)).")
-                    if not summary.get("reportages"):
-                        message = "Exemples mis à jour · Sélection par défaut."
-                    # Only worth saying when references (photos without their rush) were used.
-                    if summary.get("reference_groups"):
-                        count = summary["reference_groups"]
-                        message += (f" {count} groupe{'s' if count > 1 else ''} de références (photos sans rush) "
-                                    "utilisé" + ("s" if count > 1 else "") + " pour les prochains imports.")
-                    self.progress_label.setText(message)
-                    if job["payload"].get("warnings"):
-                        QMessageBox.information(self, APP_NAME, message + "\n\n" + "\n".join(job["payload"]["warnings"]))
-                elif job["kind"] == "export" and job["state"] == "done":
-                    count = len(job["payload"]["outputs"])
-                    self.progress_label.setText(f"{count} photos copiées dans {job['payload']['destination']}")
-                elif job["kind"] == "recovery" and job["state"] == "done":
-                    successes = len(job["payload"]["outputs"])
-                    total = len(job["payload"]["paths"])
-                    self.progress_label.setText(f"Récupération terminée · {successes}/{total} copie(s) enregistrée(s) "
-                                                f"dans {job['payload']['destination']}")
-                elif job["kind"] == "selection" and job["state"] == "done":
-                    self.progress_label.setText("Tri mis à jour · Choix manuels conservés · Validez à nouveau le lot avant l’export.")
-                self.events.close()
-                self.active_job = None
+        if self.process is None:
+            return
+        try:
+            while True:
+                self.show_progress(self.events.get_nowait())
+        except queue.Empty:
+            pass
+        if not self.process.is_alive():
+            self.job_finished()
+
+    def show_progress(self, event):
+        if event["type"] == "progress":
+            self.progress.setRange(0, event["total"])
+            self.progress.setValue(event["current"])
+            estimate = remaining_time_text(event.get("remaining_seconds"))
+            text = f"{event['current']} / {event['total']} · {event['label']}" + (f" · {estimate}" if estimate else "")
+        elif event["type"] == "phase":
+            self.progress.setRange(0, 0)
+            text = event["label"] + " · Durée restante non estimable"
+        else:
+            return
+        if not self.cancel_event.is_set():
+            self.progress_label.setText(text)
+
+    def job_finished(self):
+        self.import_notice.hide()
+        self.notice_timer.stop()
+        self.process.join()
+        self.process.close()
+        self.process = None
+        job = self.store.job(self.active_job)
+        if job["state"] == "running":
+            self.store.update_job(self.active_job, state="failed", error="Le processus a été interrompu ; la tâche peut être reprise.")
+            job = self.store.job(self.active_job)
+        for widget in self.mutators:
+            widget.setEnabled(True)
+        self.gallery.setAcceptDrops(True)
+        self.gallery.viewport().setAcceptDrops(True)
+        self.cancel_button.setEnabled(False)
+        done = job["state"] == "done"
+        self.progress.setRange(0, 100)
+        self.progress.setValue(100 if done else 0)
+        self.progress_label.setText({"done": "Traitement terminé", "paused": "Tâche suspendue · reprise disponible", "failed": "Traitement interrompu · reprise disponible"}.get(job["state"], job["state"]))
+        payload = job["payload"]
+        selected_batch = payload["batch"] if job["kind"] == "selection" else self.current_batch
+        self.reload_profiles()
+        if job["kind"] in ("export", "selection", "recovery"):
+            self.select_batch(selected_batch)
+        self.update_export_control()
+        if job["error"]:
+            self.error(job["error"])
+        if payload.get("errors"):
+            self.error("Certains fichiers n’ont pas été traités :\n" + "\n".join(f"{e['file']} : {e['error']}" for e in payload["errors"][:12]))
+        if payload.get("quarantined"):
+            QMessageBox.information(self, APP_NAME, quarantine_message(payload["quarantined"]))
+        message = finished_message(job["kind"], payload) if done else None
+        if message:
+            self.progress_label.setText(message)
+            if job["kind"] == "training" and payload.get("warnings"):
+                QMessageBox.information(self, APP_NAME, message + "\n\n" + "\n".join(payload["warnings"]))
+        self.events.close()
+        self.active_job = None
 
     def scale_preview(self):
         if self.pixmap:
             self.preview.setPixmap(self.pixmap.scaled(self.preview.size() - QSize(16, 16), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-            self.update_viewer()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, "preview"):
-            self.scale_preview()
         if hasattr(self, "import_notice"):
             self.position_import_notice()
 
@@ -1431,6 +1442,8 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setOrganizationName("AtelierPhoto")
+    french = FrenchButtons(app)
+    app.installTranslator(french)
     app.setWindowIcon(QIcon(str(resource_directory() / "app-icon.png")))
     root = data_directory()
     root.mkdir(parents=True, exist_ok=True)
@@ -1439,9 +1452,9 @@ def main():
     if not lock.tryLock(100):
         QMessageBox.information(None, APP_NAME, "Atelier Photo est déjà ouvert pour cette bibliothèque.")
         return
-    with_store = Store(root)
-    with_store.recover_interrupted_jobs()
-    with_store.close()
+    library = Store(root)
+    library.recover_interrupted_jobs()
+    library.close()
     window = Window()
     window.show()
     QTimer.singleShot(0, window.first_launch)

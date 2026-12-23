@@ -1,5 +1,7 @@
 """Presentation widgets for the desktop workspace."""
-from PySide6.QtCore import QEvent, QSize, Qt, Signal
+import re
+
+from PySide6.QtCore import QEvent, QSize, Qt, QTranslator, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -13,6 +15,37 @@ from PySide6.QtWidgets import (
     QSlider,
     QVBoxLayout,
 )
+
+# Title, stored status, keys. On a French AZERTY keyboard, the digit row types & é "
+# without Shift: both characters of each key decide.
+DECISIONS = (
+    ("Retenir", "keep", (Qt.Key.Key_1, Qt.Key.Key_Ampersand)),
+    ("À vérifier", "review", (Qt.Key.Key_2, Qt.Key.Key_Eacute)),
+    ("Écarter", "reject", (Qt.Key.Key_3, Qt.Key.Key_QuoteDbl)),
+)
+
+
+class FrenchButtons(QTranslator):
+    """Standard dialog buttons in French; Qt's own translations are not packaged."""
+
+    TEXTS = {"&Yes": "&Oui", "&No": "&Non", "Cancel": "Annuler", "Close": "Fermer"}
+
+    def translate(self, _context, source, _disambiguation=None, _n=-1):
+        return self.TEXTS.get(source)
+
+
+def typographic(text):
+    """Keep French punctuation on the line of the word it belongs to."""
+    return re.sub(r"(?<=«) | (?=[»:;?!])", "\u00a0", text)
+
+
+def label(text, name=None):
+    widget = QLabel(typographic(text))
+    widget.setWordWrap(True)
+    if name:
+        widget.setObjectName(name)
+    return widget
+
 
 PALETTES = {
     # workspace, surface, text, secondary text, divider, selection, accent, on accent
@@ -28,9 +61,9 @@ PALETTES = {
 def stylesheet(name):
     paper, surface, ink, muted, line, selected, accent, on_accent = PALETTES[name]
     return f"""
-    QWidget {{ color: {ink}; font-family: 'Segoe UI'; font-size: 13px; }}
+    QWidget {{ color: {ink}; font-size: 13px; }}
     QMainWindow, QDialog, QWidget#workspace, QTabWidget::pane {{ background: {paper}; }}
-    QWidget#pane, QWidget#canvas, QMenu, QComboBox QAbstractItemView {{ background: {surface}; }}
+    QWidget#pane, QMenu, QComboBox QAbstractItemView {{ background: {surface}; }}
     QLabel#heading {{ font-family: Georgia; font-size: 21px; }}
     QLabel#brand {{ font-size: 19px; font-weight: 600; }}
     QLabel#muted {{ color: {muted}; }}
@@ -47,12 +80,17 @@ def stylesheet(name):
     QLabel#importNotice {{ background: {accent}; color: {on_accent}; padding: 10px 18px; border-radius: 6px; }}
     QPushButton, QComboBox, QToolButton, QTabBar::tab {{ background: {surface}; color: {ink};
         padding: 6px 9px; border: 1px solid {line}; border-radius: 5px; }}
+    QComboBox::drop-down {{ border: 0; width: 22px; }}
+    QComboBox::down-arrow {{ width: 0; height: 0; border-left: 4px solid {surface};
+        border-right: 4px solid {surface}; border-top: 5px solid {muted}; }}
+    QToolButton {{ padding-right: 22px; }}
+    QToolButton::menu-indicator {{ subcontrol-origin: padding; subcontrol-position: center right; right: 6px; }}
     QPushButton:hover, QToolButton:hover, QTabBar::tab:selected {{ background: {selected}; }}
     QPushButton:checked {{ background: {selected}; border-color: {accent}; }}
     QPushButton:focus, QComboBox:focus, QToolButton:focus {{ border-color: {accent}; }}
     QPushButton#primary {{ background: {accent}; color: {on_accent}; border-color: {accent}; }}
     QPushButton:disabled, QPushButton#primary:disabled {{ color: {muted}; background: {paper}; border-color: {line}; }}
-    QListView, QTextBrowser, QLineEdit, QTableView, QTreeView {{ background: {surface}; color: {ink};
+    QListView, QTextBrowser, QLineEdit {{ background: {surface}; color: {ink};
         border: 1px solid {line}; border-radius: 5px; selection-background-color: {selected}; selection-color: {ink}; }}
     QListView::item {{ padding: 5px; }} QListView::item:selected {{ background: {selected}; color: {ink}; }}
     QMenu::item:selected {{ background: {selected}; color: {ink}; }}
@@ -77,9 +115,7 @@ class PrepareImport(QDialog):
         self.setMinimumWidth(360)
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
-        hint = QLabel("Choisissez le profil et la sélectivité avant d’importer les photos.")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
+        layout.addWidget(label("Choisissez le profil et la sélectivité avant d’importer les photos."))
         self.profiles = QComboBox()
         for row in profiles:
             self.profiles.addItem(row["name"], row["id"])
@@ -90,11 +126,8 @@ class PrepareImport(QDialog):
         caption.setBuddy(self.profiles)
         layout.addWidget(caption)
         layout.addWidget(self.profiles)
-        profile_hint = QLabel("Les reportages et références se préparent dans la colonne de gauche, avant l’import. "
-                              "Sans apprentissage, ce profil utilise les réglages fournis.")
-        profile_hint.setWordWrap(True)
-        profile_hint.setObjectName("muted")
-        layout.addWidget(profile_hint)
+        layout.addWidget(label("Les reportages et références se préparent dans la colonne de gauche, avant l’import. "
+                               "Sans apprentissage, ce profil utilise les réglages fournis.", "muted"))
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(0, 100)
         self.slider.setValue(value)
@@ -110,7 +143,6 @@ class PrepareImport(QDialog):
         layout.addLayout(ends)
         self.source = None
         controls = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        controls.button(QDialogButtonBox.StandardButton.Cancel).setText("Annuler")
         controls.rejected.connect(self.reject)
         choices = [("Importer le dépôt", "drop")] if dropped else [("Choisir un dossier…", "folder"), ("Choisir des photos…", "files")]
         for title, source in choices:
@@ -158,9 +190,7 @@ class PhotoViewer(QDialog):
         self.area.setWidget(self.photo)
         layout = QVBoxLayout(self)
         layout.addWidget(self.area, 1)
-        self.reasons = QLabel()
-        self.reasons.setObjectName("muted")
-        self.reasons.setWordWrap(True)
+        self.reasons = label("", "muted")
         layout.addWidget(self.reasons)
         bar = QHBoxLayout()
         self.previous = QPushButton("← Précédente")
@@ -170,7 +200,7 @@ class PhotoViewer(QDialog):
         self.zoom = QCheckBox("Zoom ×2")
         self.zoom.toggled.connect(self.fit)
         self.decisions = []
-        for key, (title, status) in enumerate((("Retenir", "keep"), ("À vérifier", "review"), ("Écarter", "reject")), 1):
+        for key, (title, status, _) in enumerate(DECISIONS, 1):
             choice = QPushButton(f"{title} · {key}")
             choice.setCheckable(True)
             choice.clicked.connect(lambda checked=False, s=status: self.decided.emit(s))
@@ -190,7 +220,7 @@ class PhotoViewer(QDialog):
         self.area.viewport().installEventFilter(self)
 
     def show_decision(self, status, enabled):
-        for value, choice in zip(("keep", "review", "reject"), self.decisions, strict=True):
+        for (_, value, _), choice in zip(DECISIONS, self.decisions, strict=True):
             choice.setChecked(value == status)
             choice.setEnabled(enabled)
 
@@ -198,9 +228,9 @@ class PhotoViewer(QDialog):
         if event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
             self.navigate.emit(-1 if event.key() == Qt.Key.Key_Left else 1)
             return
-        keys = {Qt.Key.Key_1: "keep", Qt.Key.Key_2: "review", Qt.Key.Key_3: "reject"}
-        if event.key() in keys and self.decisions[0].isEnabled():
-            self.decided.emit(keys[event.key()])
+        status = next((status for _, status, keys in DECISIONS if event.key() in keys), None)
+        if status and self.decisions[0].isEnabled():
+            self.decided.emit(status)
             return
         super().keyPressEvent(event)
 

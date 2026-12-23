@@ -108,7 +108,7 @@ def test_partial_import_obeys_quotas_and_resume_matches_uninterrupted_import(sto
     def prepare(path, *args):
         i = paths.index(path)
         return {"image": Image.new("RGB", (12, 12)), "features": dict(stats), "embedding": [1., 0.],
-                "digest": str(i), "time": i * 1000., "sample": None}
+                "digest": str(i), "time": i * 1000.}
 
     monkeypatch.setattr("atelier.pipeline.prepare_photo", prepare)
 

@@ -23,7 +23,7 @@ Ce document décrit ce que fait Atelier Photo, comment et avec quelles valeurs. 
 
 - **Interface.** Elle utilise Qt (PySide6) et s'exécute dans le processus principal (`app.py`, `workspace_ui.py`, `training_dialog.py`, `task_dialog.py`, `recovery_dialog.py`, `help_ui.py`).
 - **Tâches longues.** L'analyse, l'apprentissage, le tri, l'export et la récupération s'exécutent chacune dans **un processus séparé**, lancé en mode `spawn` (`pipeline.run_job`). L'interface reste fluide et une erreur du moteur ne peut pas la faire tomber. Une seule tâche tourne à la fois.
-- **Préparation parallèle.** Dans ce processus, deux fils préparent les photos à l'avance (décodage, mesures, vecteur DINOv3), au plus deux photos devant la photo en cours. Les écritures en base restent ordonnées.
+- **Préparation parallèle.** Dans ce processus, une à huit photos sont préparées en même temps (décodage, mesures, vecteur DINOv3), selon le processeur, la mémoire et la charge choisie en bas de la fenêtre : Rapide, Équilibrée ou Discrète (`performance.py`). Les écritures en base restent ordonnées et la charge ne change jamais les résultats.
 - **Aperçus.** L'aperçu et la vue agrandie affichent la copie d'analyse de la photo : aucun rendu n'est calculé.
 - **Bibliothèque.** C'est une base SQLite (`library.sqlite3`, journal WAL, clés étrangères actives, `secure_delete=ON`) accompagnée de dossiers privés.
 - **Dossier de données.**
@@ -37,7 +37,7 @@ Ce document décrit ce que fait Atelier Photo, comment et avec quelles valeurs. 
   La variable d'environnement `ATELIER_DATA_DIR` le remplace.
 - **Contenu du dossier de données.**
   - `library.sqlite3` : la base.
-  - `interface.ini` : palette, profil actif, largeur et visibilité des colonnes.
+  - `interface.ini` : palette, profil actif, charge, largeur et visibilité des colonnes.
   - `application.lock` : verrou qui empêche d'ouvrir deux fois la même bibliothèque.
   - `profiles/<profil>/batches/<lot>/<photo>.png` : copie d'analyse et d'aperçu, 1 280 px au plus.
   - `profiles/<profil>/batches/<lot>/<photo>.jpg` : vignette, 240 × 180 px au plus, qualité 85.
@@ -106,7 +106,7 @@ Pour chaque photo importée :
    - Modèle : DINOv3 ViT-S/16, dépôt `onnx-community/dinov3-vits16-pretrain-lvd1689m-ONNX`, format ONNX float32.
    - Entrée : l'image est redimensionnée en 448 × 448 (bilinéaire) et normalisée avec les moyennes et écarts-types ImageNet (0,485 0,456 0,406 / 0,229 0,224 0,225).
    - Sortie : `pooler_output`, un vecteur de 384 dimensions, normalisé à la norme 1.
-   - Exécution : sur le processeur seul (`CPUExecutionProvider`), avec 2 fils intra-opération et 1 inter-opération, sans profilage.
+   - Exécution : sur le processeur seul (`CPUExecutionProvider`), avec 1 ou 2 fils intra-opération selon la charge et 1 inter-opération, sans profilage.
    - **Comparaison :** la ressemblance entre deux photos est le produit scalaire de leurs vecteurs, entre −1 et 1.
    - **Intégrité :** `model_assets.verify_model` compare l'empreinte SHA-256 du graphe et des poids à celles du manifeste `model.json` avant tout chargement. La version de l'encodeur (nom, prétraitement, empreintes) est enregistrée avec chaque vecteur. Des vecteurs d'une autre version ne sont jamais mélangés : un lot créé avec un modèle exige ce modèle.
 5. **Copies privées.** Atelier enregistre une copie d'analyse en PNG (compression rapide), qui sert aussi d'aperçu, et une vignette JPEG.
@@ -233,7 +233,7 @@ Ce tri est fait automatiquement à la fin de chaque import, sur tout le lot.
 
 - **Bibliothèque locale.** Les profils, lots, aperçus, vecteurs et corrections restent dans la bibliothèque locale. Les photos sources et les exports restent dans vos dossiers.
 - **Supprimer un lot.** Son dossier de cache est renommé d'abord, pour qu'une erreur ne laisse pas d'enregistrement orphelin, puis il est supprimé. Les corrections déjà apprises sont conservées.
-- **Supprimer un profil ou repartir de zéro.** Tous ses enregistrements et dossiers sont effacés. La base est compactée (`VACUUM`) et `secure_delete` réécrit les pages libérées.
+- **Supprimer un profil.** Tous ses enregistrements et dossiers sont effacés. La base est compactée (`VACUUM`) et `secure_delete` réécrit les pages libérées.
 - **Distribution.** La préparation d'une version (`scripts/distribution_assets.py`) refuse tout fichier non autorisé dans `atelier/assets`. Elle vérifie aussi que le profil fourni ne contient que des paramètres numériques, sans nom de fichier ni métadonnée d'apprentissage.
 
 ## 13. Autodiagnostic

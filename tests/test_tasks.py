@@ -1,7 +1,9 @@
+from datetime import UTC, datetime
+
 import pytest
 from PySide6.QtWidgets import QDialog, QMessageBox
 
-from atelier.store import SCHEMA_VERSION, Store, uid
+from atelier.store import SCHEMA_VERSION, Store, pack, uid
 from atelier.task_dialog import TaskDialog
 
 
@@ -37,15 +39,17 @@ def test_delete_export_preserves_batch_and_exported_files(store, tmp_path):
 def test_delete_training_task_preserves_profile_and_partial_samples(store):
     profile = store.create_profile("Apprentissage")
     reportage = uid()
-    job = store.new_job(profile, "training", {"reportages": [{"id": reportage, "name": "Reportage"}],
-                                             "items": [{"reportage": reportage, "path": "photo.jpg", "role": "rush"}]})
-    store.set_model(profile, {"previous": True})
+    job = store.new_job(profile, "training", {
+        "catalog": [{"id": reportage, "name": "Reportage", "rush": ["photo.jpg"], "kept": ["retenue.jpg"]}]})
+    with store.db:
+        store.db.execute("UPDATE profiles SET model=?", (pack({"previous": True}),))
     store.add_training(uid(), profile, reportage, "rush", "photo.jpg", {})
     store.update_job(job, state="paused")
     store.delete_job(job, profile)
     assert store.model(profile) == {"previous": True}
-    assert len(store.reportages(profile)) == len(store.training(profile)) == 1
-    assert store.training(profile, completed_only=True) == []
+    assert len(store.training(profile)) == 1
+    [saved] = store.reportages(profile)
+    assert saved["rush"] == ["photo.jpg"] and not saved["ready"]
 
 
 def test_delete_task_rejects_other_profiles_and_running_or_finished_tasks(store):
@@ -122,3 +126,39 @@ def test_library_from_another_schema_is_refused(store):
         store.db.execute(f"PRAGMA user_version={SCHEMA_VERSION - 1}")
     with pytest.raises(RuntimeError, match="autre version"):
         Store(store.root)
+
+
+def test_deleting_a_profile_erases_all_its_data_and_nothing_else(store):
+    profiles = [store.create_profile(name) for name in ("Supprimé", "Conservé")]
+    for profile in profiles:
+        batch = store.create_batch(profile, "Lot", store.snapshot(profile, "test"), .5)
+        store.save_photo(uid(), batch, "photo.jpg", {"embedding": [1.], "decision": "keep", "manual_decision": True})
+        store.validate(batch, profile)
+        reportage, group = uid(), uid()
+        store.new_job(profile, "training", {
+            "catalog": [{"id": reportage, "name": "R", "rush": ["a.jpg"], "kept": ["b.jpg"]}],
+            "reference_catalog": [{"id": group, "name": "G", "paths": ["c.jpg"]}]})
+        store.add_training(uid(), profile, reportage, "rush", "a.jpg", {})
+        store.add_reference(profile, uid(), "empreinte", "c.jpg", {}, group=group, path="c.jpg")
+        with store.db:
+            store.db.execute("INSERT INTO quarantine(profile,path,original) VALUES(?,'x','x')", (profile,))
+        (store.private_dir(profile, "batches", batch) / "photo.png").write_bytes(b"preview")
+    tables = [row["name"] for row in store.rows("SELECT name FROM sqlite_master WHERE type='table'")]
+    before = {table: len(store.rows(f"SELECT * FROM {table}")) for table in tables}
+    assert all(count == 2 for count in before.values()), before
+    store.delete_profile(profiles[0])
+    assert {table: len(store.rows(f"SELECT * FROM {table}")) for table in tables} == dict.fromkeys(tables, 1)
+    assert [p["id"] for p in store.profiles()] == [profiles[1]]
+    assert [p.name for p in (store.root / "profiles").iterdir()] == [profiles[1]]
+
+
+def test_batches_and_tasks_show_local_time(store):
+    profile = store.create_profile("Dates")
+    batch = store.create_batch(profile, "Lot", {}, .5)
+    store.new_job(profile, "export", {"batch": batch})
+    with store.db:
+        store.db.execute("UPDATE batches SET created='2026-12-23 23:38:59'")
+        store.db.execute("UPDATE jobs SET created='2026-12-23 23:38:59'")
+    expected = datetime(2026, 12, 23, 23, 38, 59, tzinfo=UTC).astimezone().strftime("%d/%m/%Y %H:%M")
+    assert store.batches(profile)[0]["created"] == expected
+    assert store.unfinished_jobs(profile)[0]["created"] == expected

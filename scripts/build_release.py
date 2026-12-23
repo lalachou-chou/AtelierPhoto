@@ -181,8 +181,8 @@ def main():
             verify_distribution_assets(asset_root / "atelier" / "assets")
             collect_notices(bundle)
             if sys.platform == "darwin":
-                from macos_bundle import seal_bundle
-                from macos_onnx import ensure_app_onnx_dylib_alias
+                from scripts.macos_bundle import seal_bundle
+                from scripts.macos_onnx import ensure_app_onnx_dylib_alias
                 ensure_app_onnx_dylib_alias(bundle)
                 seal_bundle(bundle)  # Apple Silicon requires an identity-free ad-hoc seal.
         print("Bundle vérifié :", binaries[0])

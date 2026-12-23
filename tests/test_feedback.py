@@ -18,11 +18,11 @@ def test_clear_feedback_preserves_training_batches_and_other_profiles(store):
     profile, other = store.create_profile("Un"), store.create_profile("Deux")
     reportage = uid()
     job = store.new_job(profile, "training", {
-        "reportages": [{"id": reportage, "name": "Reportage"}],
-        "items": [{"reportage": reportage, "role": "rush", "path": "source.jpg"}],
+        "catalog": [{"id": reportage, "name": "Reportage", "rush": ["source.jpg"], "kept": ["retenue.jpg"]}],
+        "selected_reportages": [reportage], "removed_reportages": [],
     })
     store.add_training(uid(), profile, reportage, "rush", "source.jpg", {})
-    model = {"reportages": 1, "photos": 6, "kept": 2, "pairs": 0}
+    model = {"reportages": 1, "photos": 6, "kept": 2}
     store.complete_training(job, model, store.job(job)["payload"])
     batch = corrected_batch(store, profile)
     corrected_batch(store, other)

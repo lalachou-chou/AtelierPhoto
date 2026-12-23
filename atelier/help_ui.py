@@ -4,7 +4,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QFrame,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QScrollArea,
     QTabWidget,
@@ -12,6 +11,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from .workspace_ui import label, typographic
 
 QUICK = """
 <h2>Du rush au tri</h2>
@@ -148,14 +149,6 @@ STEPS = (
 )
 
 
-def guide_label(text, name=None):
-    item = QLabel(text)
-    item.setWordWrap(True)
-    if name:
-        item.setObjectName(name)
-    return item
-
-
 class GuideDialog(QDialog):
     """A navigable workflow: arrows connect actual consecutive user actions."""
 
@@ -166,14 +159,14 @@ class GuideDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(16)
-        layout.addWidget(guide_label("BIENVENUE DANS ATELIER PHOTO", "eyebrow"))
-        layout.addWidget(guide_label("Votre regard, votre profil, vos photos.", "guideTitle"))
+        layout.addWidget(label("BIENVENUE DANS ATELIER PHOTO", "eyebrow"))
+        layout.addWidget(label("Votre regard, votre profil, vos photos.", "guideTitle"))
         rail = QHBoxLayout()
         rail.setSpacing(6)
         self.steps = []
         for index, (name, *_) in enumerate(STEPS):
             if index:
-                rail.addWidget(guide_label("→", "flowArrow"))
+                rail.addWidget(label("→", "flowArrow"))
             step = QPushButton(f"{index + 1} · {name}")
             step.setCheckable(True)
             step.setAutoDefault(False)
@@ -190,8 +183,8 @@ class GuideDialog(QDialog):
         body = QVBoxLayout(self.body)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(16)
-        self.title = guide_label("", "heading")
-        self.intro = guide_label("")
+        self.title = label("", "heading")
+        self.intro = label("")
         body.addWidget(self.title)
         body.addWidget(self.intro)
         flow = QHBoxLayout()
@@ -199,7 +192,7 @@ class GuideDialog(QDialog):
         self.cards = []
         for i in range(3):
             if i:
-                arrow = guide_label("→", "flowArrow")
+                arrow = label("→", "flowArrow")
                 arrow.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 flow.addWidget(arrow)
             card = QFrame()
@@ -207,16 +200,16 @@ class GuideDialog(QDialog):
             card_layout = QVBoxLayout(card)
             card_layout.setContentsMargins(16, 16, 16, 16)
             card_layout.setSpacing(12)
-            card_layout.addWidget(guide_label(f"0{i + 1}", "eyebrow"))
-            title = guide_label("", "cardTitle")
-            text = guide_label("")
+            card_layout.addWidget(label(f"0{i + 1}", "eyebrow"))
+            title = label("", "cardTitle")
+            text = label("")
             card_layout.addWidget(title)
             card_layout.addWidget(text)
             card_layout.addStretch()
             flow.addWidget(card, 1)
             self.cards.append((title, text))
         body.addLayout(flow, 1)
-        self.tip = guide_label("", "guideTip")
+        self.tip = label("", "guideTip")
         body.addWidget(self.tip)
         scroll.setWidget(self.body)
         layout.addWidget(scroll, 1)
@@ -224,7 +217,7 @@ class GuideDialog(QDialog):
         later = QPushButton("Plus tard")
         later.clicked.connect(self.reject)
         footer.addWidget(later)
-        self.position = guide_label("", "muted")
+        self.position = label("", "muted")
         footer.addWidget(self.position)
         footer.addStretch()
         self.previous = QPushButton("← Précédent")
@@ -244,11 +237,11 @@ class GuideDialog(QDialog):
         self.index = max(0, min(index, len(STEPS) - 1))
         _, title, intro, cards, tip = STEPS[self.index]
         self.title.setText(title)
-        self.intro.setText(intro)
+        self.intro.setText(typographic(intro))
         for (heading, body), (caption, text) in zip(self.cards, cards, strict=True):
             heading.setText(caption)
-            body.setText(text)
-        self.tip.setText("À retenir · " + tip)
+            body.setText(typographic(text))
+        self.tip.setText(typographic("À retenir · " + tip))
         self.position.setText(f"{self.index + 1} / {len(STEPS)}")
         self.previous.setEnabled(self.index > 0)
         self.next.setText("Ouvrir les profils →" if self.index == len(STEPS) - 1 else "Suivant →")
@@ -301,6 +294,7 @@ def show_help(parent):
     tabs.addTab(advanced, "Aide avancée")
     layout.addWidget(tabs)
     replay = QPushButton("Revoir le tutoriel")
+
     def replay_guide():
         if guide(dialog):
             dialog.accept()

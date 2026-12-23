@@ -2,8 +2,17 @@ from pathlib import Path
 
 import pytest
 from PIL import Image
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import QDialog, QFileDialog, QPushButton
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import (
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QInputDialog,
+    QMessageBox,
+    QPushButton,
+)
 
 from atelier.app import Window
 from atelier.help_ui import STEPS, GuideDialog
@@ -11,7 +20,13 @@ from atelier.imaging import digest
 from atelier.pipeline import export_one
 from atelier.store import uid
 from atelier.training_dialog import TrainingDialog
-from atelier.workspace_ui import PALETTES, PhotoViewer, PrepareImport
+from atelier.workspace_ui import (
+    PALETTES,
+    FrenchButtons,
+    PhotoViewer,
+    PrepareImport,
+    typographic,
+)
 
 
 def test_guide_navigation_and_profiles_handoff(qapp, store, monkeypatch):
@@ -207,3 +222,56 @@ def test_viewer_navigation_and_decisions(qapp, store, monkeypatch):
         assert next(r for r in store.photos(batch) if r["id"] == first)["data"]["decision"] == "keep"
     finally:
         window.close()
+
+
+@pytest.mark.parametrize("keys", [
+    (Qt.Key.Key_1, Qt.Key.Key_2, Qt.Key.Key_3),
+    (Qt.Key.Key_Ampersand, Qt.Key.Key_Eacute, Qt.Key.Key_QuoteDbl),  # AZERTY digit row, without Shift
+])
+def test_decision_keys_work_on_qwerty_and_azerty_keyboards(qapp, store, keys):
+    profile = store.create_profile("Clavier")
+    batch = store.create_batch(profile, "Lot", {}, .5)
+    store.save_photo("photo", batch, "photo.png", {"decision": "error", "reasons": []})
+    window = Window(store.root)
+    viewer = PhotoViewer(window)
+    try:
+        window.show()
+        window.activateWindow()
+        qapp.processEvents()
+        decided = []
+        viewer.decided.connect(decided.append)
+        for key, status in zip(keys, ("keep", "review", "reject"), strict=True):
+            QTest.keyClick(window, key)
+            assert store.photos(batch)[0]["data"]["decision"] == status
+        viewer.setModal(True)  # as in the application: the window behind gets no key
+        viewer.show()
+        viewer.activateWindow()
+        qapp.processEvents()
+        for key in keys:
+            QTest.keyClick(viewer, key)
+        assert decided == ["keep", "review", "reject"]
+    finally:
+        viewer.close()
+        window.close()
+
+
+def test_standard_buttons_are_french(qapp):
+    french = FrenchButtons()
+    qapp.installTranslator(french)
+    try:
+        buttons = QMessageBox.StandardButton
+        box = QMessageBox(QMessageBox.Icon.Question, "", "", buttons.Yes | buttons.No | buttons.Ok)
+        assert [box.button(b).text().replace("&", "") for b in (buttons.Yes, buttons.No, buttons.Ok)] == ["Oui", "Non", "OK"]
+        prompt = QInputDialog()
+        prompt.setLabelText("Nom")
+        prompt.show()
+        assert "Annuler" in {b.text() for b in prompt.findChildren(QPushButton)}
+        prompt.close()
+        close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        assert close.buttons()[0].text() == "Fermer"
+    finally:
+        qapp.removeTranslator(french)
+
+
+def test_french_punctuation_stays_with_its_word():
+    assert typographic("Cliquez sur « Aide » : voilà !") == "Cliquez sur «\u00a0Aide\u00a0»\u00a0: voilà\u00a0!"

@@ -118,7 +118,6 @@ class TrainingDialog(QDialog):
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Annuler")
         buttons.rejected.connect(self.reject)
         self.start = buttons.addButton("Lancer l’apprentissage", QDialogButtonBox.ButtonRole.AcceptRole)
         self.start.setObjectName("primary")

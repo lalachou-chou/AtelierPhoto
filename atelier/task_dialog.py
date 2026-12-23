@@ -34,7 +34,6 @@ class TaskDialog(QDialog):
             self.list.addItem(item)
         layout.addWidget(self.list)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.button(QDialogButtonBox.StandardButton.Close).setText("Fermer")
         buttons.rejected.connect(self.reject)
         self.resume = buttons.addButton("Reprendre", QDialogButtonBox.ButtonRole.ActionRole)
         self.delete = buttons.addButton("Supprimer", QDialogButtonBox.ButtonRole.ActionRole)

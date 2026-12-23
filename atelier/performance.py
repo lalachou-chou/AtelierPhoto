@@ -22,8 +22,8 @@ DESCRIPTIONS = {
 # Measured plateau: beyond eight photos in parallel the DINOv3 encoder and the
 # decoders compete for memory bandwidth and the gain disappears.
 MAX_WORKERS = 8
-# Peak memory of one photo being prepared (24–45 Mpx RAW developed at half size,
-# rendered XMP references), with a margin.
+# Peak memory of one photo being prepared (24–45 Mpx RAW developed at half size),
+# with a margin.
 WORKER_MEMORY = 600 * 1024 ** 2
 # Never let prepared photos take more than this share of the installed memory.
 MEMORY_SHARE = .3

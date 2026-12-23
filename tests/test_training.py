@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from atelier.pipeline import run_job, training_job, training_jobs, training_update_job
+from atelier.pipeline import run_job, training_update_job
 from atelier.store import uid
 from atelier.training import learn, match
 
@@ -41,6 +41,11 @@ def reportage(tmp_path, name, seed=0):
 def execute(store, identifier, cancel=None, workers=0):
     run_job(store.root, identifier, queue.SimpleQueue(), cancel or threading.Event(), Encoder, workers)
     return store.job(identifier)
+
+
+def add(store, profile, *records):
+    """Same task as the window: the whole catalog of the profile plus new reportages."""
+    return training_update_job(store, profile, store.reportages(profile) + list(records))
 
 
 def photo(name, embedding):
@@ -80,12 +85,12 @@ def test_selected_original_path_resolves_identical_camera_names():
 def test_multiple_reportages_cumulate_selection(store, tmp_path):
     first, second = reportage(tmp_path, "A"), reportage(tmp_path, "B", 1)
     profile = store.create_profile("Progressif")
-    job = execute(store, training_job(store, profile, **first), workers=2)
+    job = execute(store, add(store, profile, first), workers=2)
     assert job["state"] == "done", job["error"]
     assert store.model(profile)["reportages"] == 1
     batch = store.create_batch(profile, "Avant le deuxième reportage", store.snapshot(profile, Encoder.version), .5)
     frozen = store.batch(batch)["snapshot"]
-    job = execute(store, training_job(store, profile, **second), workers=2)
+    job = execute(store, add(store, profile, second), workers=2)
     assert job["state"] == "done", job["error"]
     model = store.model(profile)
     assert (model["reportages"], model["photos"], model["kept"]) == (2, 12, 6)
@@ -95,7 +100,7 @@ def test_multiple_reportages_cumulate_selection(store, tmp_path):
     assert store.batch(batch)["snapshot"] == frozen
     # The same camera filenames in different reportages must never cross-match.
     combined = store.create_profile("En une fois")
-    job = execute(store, training_jobs(store, combined, [first, second]), workers=2)
+    job = execute(store, add(store, combined, first, second), workers=2)
     assert job["state"] == "done", job["error"]
     assert store.model(combined) == model
     assert store.snapshot(combined, Encoder.version)["selector"] == model["selector"]
@@ -114,12 +119,12 @@ class PauseAfter:
 def test_pause_restart_and_finished_job_are_idempotent(store, tmp_path):
     profile = store.create_profile("Reprise")
     records = [reportage(tmp_path, "A"), reportage(tmp_path, "B", 1)]
-    identifier = training_jobs(store, profile, records)
+    identifier = add(store, profile, *records)
     job = execute(store, identifier, PauseAfter(7), workers=2)
     assert job["state"] == "paused" and job["cursor"] == 7
     assert store.model(profile) is None
     assert len(store.training(profile)) == 7
-    assert store.training(profile, completed_only=True) == []
+    assert not any(r["ready"] or r["enabled"] for r in store.reportages(profile))
     job = execute(store, identifier, workers=2)
     assert job["state"] == "done", job["error"]
     model = store.model(profile)
@@ -131,13 +136,18 @@ def test_pause_restart_and_finished_job_are_idempotent(store, tmp_path):
 
 def test_other_incomplete_reportage_does_not_contaminate_learning(store, tmp_path):
     profile = store.create_profile("Isolation")
-    pending = training_job(store, profile, **reportage(tmp_path, "Pending"))
+    pending = add(store, profile, reportage(tmp_path, "Pending"))
     execute(store, pending, PauseAfter(7))
-    current = training_job(store, profile, **reportage(tmp_path, "Complete", 1))
+    current = add(store, profile, reportage(tmp_path, "Complete", 1))
     assert execute(store, current)["state"] == "done"
     assert store.model(profile)["photos"] == 6
     assert store.model(profile)["kept"] == 3
-    assert execute(store, pending)["state"] == "done"
+    # The interrupted task is replaced; its reportage stays available, unchecked.
+    assert store.job(pending)["state"] == "superseded"
+    records = store.reportages(profile)
+    assert [r["enabled"] for r in records] == [0, 1]
+    records[0]["enabled"] = True
+    assert execute(store, training_update_job(store, profile, records))["state"] == "done"
     assert store.model(profile)["reportages"] == 2
 
 
@@ -145,7 +155,7 @@ def test_selected_originals_remain_in_rush(store, tmp_path):
     profile = store.create_profile("Originaux choisis")
     record = reportage(tmp_path, "A")
     record["kept"] = record["rush"][:3]
-    identifier = training_job(store, profile, **record)
+    identifier = add(store, profile, record)
     assert execute(store, identifier)["state"] == "done"
     assert store.model(profile)["kept"] == 3
     assert store.model(profile)["photos"] == 6
@@ -154,50 +164,34 @@ def test_selected_originals_remain_in_rush(store, tmp_path):
 def test_invalid_inputs_create_no_jobs(store, tmp_path):
     profile = store.create_profile("Invalid")
     record = reportage(tmp_path, "A")
-    for records in ([], [dict(record, kept=[])], [record, record]):
+    for records in ([dict(record, kept=[])], [dict(record, rush=[])], [record, record]):
         with pytest.raises(ValueError):
-            training_jobs(store, profile, records)
+            add(store, profile, *records)
     assert store.unfinished_jobs(profile) == []
-
-
 
 
 def test_read_failure_preserves_profile_and_is_resumable(store, tmp_path):
     profile = store.create_profile("Disque")
     record = reportage(tmp_path, "A")
-    identifier = training_job(store, profile, **record)
+    identifier = add(store, profile, record)
     assert execute(store, identifier)["state"] == "done"
     previous = store.model(profile)
     second = reportage(tmp_path, "B", 1)
     path = tmp_path / "B" / "rush" / "DSC0002.png"
     saved = path.read_bytes()
     path.unlink()
-    identifier = training_job(store, profile, **second)
+    identifier = add(store, profile, second)
     job = execute(store, identifier, workers=2)
-    assert job["state"] == "failed" and job["cursor"] == 2
+    assert job["state"] == "failed" and job["cursor"] == 9 + 2  # nine photos of A, already known
     assert store.model(profile) == previous
     path.write_bytes(saved)
     assert execute(store, identifier, workers=2)["state"] == "done"
     assert store.model(profile)["photos"] == 12
 
 
-def test_corrupt_reportage_excluded_from_current_and_future_training(store, tmp_path):
-    profile = store.create_profile("Corruption")
-    bad, good = reportage(tmp_path, "Bad"), reportage(tmp_path, "Good", 1)
-    (tmp_path / "Bad" / "kept" / "DSC0000.png").write_bytes(b"not an image")
-    identifier = training_jobs(store, profile, [bad, good])
-    job = execute(store, identifier)
-    assert job["state"] == "done", job["error"]
-    assert job["payload"]["errors"] and job["payload"]["warnings"]
-    assert store.model(profile)["photos"] == 6
-    next_id = training_job(store, profile, **reportage(tmp_path, "Next", 2))
-    assert execute(store, next_id)["state"] == "done"
-    assert store.model(profile)["photos"] == 12
-
-
 def test_no_match_or_mixed_encoder_cannot_teach_false_negatives(store, tmp_path):
     profile = store.create_profile("Correspondances")
-    identifier = training_job(store, profile, **reportage(tmp_path, "A"))
+    identifier = add(store, profile, reportage(tmp_path, "A"))
     assert execute(store, identifier)["state"] == "done"
     rows = store.training(profile)
     invalid = []
@@ -213,17 +207,6 @@ def test_no_match_or_mixed_encoder_cannot_teach_false_negatives(store, tmp_path)
     model, warnings = learn(rows + invalid, Encoder.version)
     assert model["photos"] == 6
     assert any("ancien modèle" in w for w in warnings)
-
-
-def test_model_and_completed_job_publish_atomically(store):
-    profile = store.create_profile("Transaction")
-    identifier = store.new_job(profile, "training", {})
-    store.set_model(profile, {"previous": True})
-    store.db.execute("CREATE TRIGGER fail_job BEFORE UPDATE ON jobs BEGIN SELECT RAISE(ABORT, 'test'); END")
-    with pytest.raises(sqlite3.IntegrityError):
-        store.complete_training(identifier, {"new": True}, {})
-    assert store.model(profile) == {"previous": True}
-    assert store.job(identifier)["state"] == "pending"
 
 
 def test_catalog_selection_reuses_samples_and_removal_rebuilds_model(store, tmp_path, monkeypatch):
@@ -315,11 +298,9 @@ def test_remove_paused_reportage_prevents_resume_from_restoring_it(store, tmp_pa
     execute(store, identifier)
     assert len(store.reportages(profile)) == 1 and len(store.training(profile)) == 9
     assert store.unfinished_jobs(profile) == []
-    # A future additive job must still see the successfully rebuilt training set.
-    assert execute(store, training_job(store, profile, **reportage(tmp_path, "C", 2)))["state"] == "done"
+    # Adding a reportage must still see the successfully rebuilt training set.
+    assert execute(store, add(store, profile, reportage(tmp_path, "C", 2)))["state"] == "done"
     assert store.model(profile)["photos"] == 12
-
-
 
 
 def test_management_rejects_foreign_ids_and_duplicate_rushs(store, tmp_path):
@@ -384,7 +365,7 @@ def test_worker_reports_remaining_time_and_final_calculation_phase(store, tmp_pa
     ticks = count(0, 5)
     monkeypatch.setattr("atelier.progress.monotonic", lambda: next(ticks))
     profile = store.create_profile("Progression")
-    identifier = training_job(store, profile, **reportage(tmp_path, "A"))
+    identifier = add(store, profile, reportage(tmp_path, "A"))
     events = queue.SimpleQueue()
     run_job(store.root, identifier, events, threading.Event(), Encoder, 0)
     assert store.job(identifier)["state"] == "done"

@@ -2,7 +2,6 @@ import json
 import shutil
 import sqlite3
 import uuid
-from contextlib import contextmanager
 from pathlib import Path
 
 # Bump on any schema change. Libraries from another schema are refused, not migrated.
@@ -102,11 +101,6 @@ class Store:
         with self.db:
             self.db.execute("UPDATE jobs SET state='paused', error='Traitement interrompu ; reprise disponible.' WHERE state='running'")
 
-    @contextmanager
-    def atomic(self):
-        with self.db:
-            yield
-
     def rows(self, sql, args=()):
         return [dict(row) for row in self.db.execute(sql, args)]
 
@@ -145,17 +139,13 @@ class Store:
         target.mkdir(parents=True, exist_ok=True)
         return target
 
-    def wipe(self, profile, delete=False):
+    def delete_profile(self, profile):
         target = (self.root / "profiles" / profile).resolve()
         if not target.is_relative_to(self.root / "profiles") or target == self.root / "profiles":
             raise ValueError("Chemin interne invalide")
         with self.db:
-            for table in ("feedback", "jobs", "batches", "reference_groups", "refs", "training", "reportages", "quarantine"):
-                self.db.execute(f"DELETE FROM {table} WHERE profile=?", (profile,))
-            if delete:
-                self.db.execute("DELETE FROM profiles WHERE id=?", (profile,))
-            else:
-                self.db.execute("UPDATE profiles SET version=version+1, model=NULL WHERE id=?", (profile,))
+            # Every table of the profile is declared ON DELETE CASCADE.
+            self.db.execute("DELETE FROM profiles WHERE id=?", (profile,))
         if target.exists():
             shutil.rmtree(target)
         self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -218,10 +208,6 @@ class Store:
         row = self.db.execute("SELECT model FROM profiles WHERE id=?", (profile,)).fetchone()
         return json.loads(row["model"]) if row and row["model"] else None
 
-    def set_model(self, profile, model):
-        with self.db:
-            self.db.execute("UPDATE profiles SET model=?, version=version+1 WHERE id=?", (pack(model) if model else None, profile))
-
     def add_training(self, identifier, profile, reportage, role, path, data):
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO training VALUES(?,?,?,?,?,?)", (identifier, profile, reportage, role, str(path), pack(data)))
@@ -229,21 +215,6 @@ class Store:
     def has_training(self, profile, reportage, role, path):
         return self.db.execute("SELECT 1 FROM training WHERE profile=? AND reportage=? AND role=? AND path=?",
                                (profile, reportage, role, str(path))).fetchone() is not None
-
-    def _register_reportages(self, profile, payload, completed=False):
-        records = payload.get("catalog", payload.get("reportages", []))
-        errors = {e["reportage"] for e in payload.get("errors", [])}
-        by_reportage = {}
-        for item in payload.get("items", []):
-            if item["role"] == "reference":
-                continue
-            by_reportage.setdefault(item["reportage"], {"rush": [], "kept": []})[item["role"]].append(item["path"])
-        for record in records:
-            paths = {role: record.get(role, by_reportage.get(record["id"], {}).get(role, []))
-                     for role in ("rush", "kept")}
-            ready = completed and record["id"] not in errors
-            self.db.execute("INSERT OR IGNORE INTO reportages(id,profile,name,paths,enabled,ready) VALUES(?,?,?,?,?,?)",
-                            (record["id"], profile, record["name"], pack(paths), int(ready), int(ready)))
 
     def forget_source(self, profile, owner, role, path):
         """Drop a source photo set aside as corrupt from a reportage or reference group."""
@@ -265,43 +236,28 @@ class Store:
             record.update(json.loads(record.pop("paths")))
         return records
 
-    def training(self, profile, *, completed_only=False, include_job=None):
-        allowed = None
-        if completed_only:
-            allowed = {r["id"] for r in self.reportages(profile) if r["enabled"] and r["ready"]}
-            if include_job:
-                payload = self.job(include_job)["payload"]
-                ids = {r["id"] for r in payload.get("reportages", [])}
-                failed = {e["reportage"] for e in payload.get("errors", [])}
-                allowed.update(ids - failed)
+    def training(self, profile):
         return [dict(r, data=json.loads(r["data"]))
-                for r in self.rows("SELECT * FROM training WHERE profile=? ORDER BY rowid", (profile,))
-                if allowed is None or r["reportage"] in allowed]
+                for r in self.rows("SELECT * FROM training WHERE profile=? ORDER BY rowid", (profile,))]
 
     def complete_training(self, identifier, model, payload):
         """Publish the model and mark its source task done in one transaction."""
         job = self.job(identifier)
         base = (self.root / "profiles" / job["profile"] / "training").resolve()
-        removed_paths = [(base / removed).resolve() for removed in payload.get("removed_reportages", [])]
+        removed_paths = [(base / removed).resolve() for removed in payload["removed_reportages"]]
         orphan_paths = []
         if not base.is_relative_to(self.root / "profiles") or any(target.parent != base for target in removed_paths):
             raise ValueError("Chemin interne invalide")
         with self.db:
             self.db.execute("UPDATE profiles SET model=?, version=version+1 WHERE id=?", (pack(model) if model else None, job["profile"]))
-            if "selected_reportages" in payload:
-                self.db.execute("UPDATE reportages SET enabled=0 WHERE profile=?", (job["profile"],))
-                active = payload["selected_reportages"]
-                for removed in payload.get("removed_reportages", []):
-                    self.db.execute("DELETE FROM training WHERE profile=? AND reportage=?", (job["profile"], removed))
-                    self.db.execute("DELETE FROM reportages WHERE profile=? AND id=?", (job["profile"], removed))
-                self.db.execute("UPDATE jobs SET state='superseded' WHERE profile=? AND kind='training' AND id!=? AND state!='done'",
-                                (job["profile"], identifier))
-            else:
-                failed = {e["reportage"] for e in payload.get("errors", [])}
-                active = [r["id"] for r in payload.get("reportages", [])]
-                active = [r for r in active if r not in failed]
+            self.db.execute("UPDATE reportages SET enabled=0 WHERE profile=?", (job["profile"],))
+            for removed in payload["removed_reportages"]:
+                self.db.execute("DELETE FROM training WHERE profile=? AND reportage=?", (job["profile"], removed))
+                self.db.execute("DELETE FROM reportages WHERE profile=? AND id=?", (job["profile"], removed))
+            self.db.execute("UPDATE jobs SET state='superseded' WHERE profile=? AND kind='training' AND id!=? AND state!='done'",
+                            (job["profile"], identifier))
             self.db.executemany("UPDATE reportages SET enabled=1,ready=1 WHERE profile=? AND id=?",
-                                [(job["profile"], r) for r in active])
+                                [(job["profile"], r) for r in payload["selected_reportages"]])
             if "reference_catalog" in payload:
                 self.db.execute("UPDATE reference_groups SET enabled=0 WHERE profile=?", (job["profile"],))
                 self.db.executemany("DELETE FROM reference_groups WHERE profile=? AND id=?",
@@ -339,7 +295,8 @@ class Store:
         return identifier
 
     def batches(self, profile):
-        return self.rows("SELECT id,name,created FROM batches WHERE profile=? ORDER BY rowid DESC", (profile,))
+        # SQLite stores UTC; the interface shows the computer's local time.
+        return self.rows("SELECT id,name,strftime('%d/%m/%Y %H:%M',created,'localtime') AS created FROM batches WHERE profile=? ORDER BY rowid DESC", (profile,))
 
     def learning_count(self, profile):
         return self.db.execute("SELECT COUNT(*) FROM feedback WHERE profile=?", (profile,)).fetchone()[0]
@@ -386,8 +343,6 @@ class Store:
             raise ValueError("Lot introuvable")
         row = dict(record)
         row["snapshot"] = json.loads(row["snapshot"])
-        row.pop("filter_enabled", None)
-        row.pop("crops_enabled", None)
         return row
 
     def photos(self, batch):
@@ -405,7 +360,10 @@ class Store:
         identifier = uid()
         with self.db:
             if kind == "training":
-                self._register_reportages(profile, payload)
+                for record in payload["catalog"]:
+                    self.db.execute("INSERT OR IGNORE INTO reportages(id,profile,name,paths) VALUES(?,?,?,?)",
+                                    (record["id"], profile, record["name"],
+                                     pack({role: record[role] for role in ("rush", "kept")})))
                 for group in payload.get("reference_catalog", []):
                     self.db.execute("INSERT OR IGNORE INTO reference_groups(id,profile,name,paths) VALUES(?,?,?,?)",
                                     (group["id"], profile, group["name"], pack(group["paths"])))
@@ -428,7 +386,8 @@ class Store:
             self.db.execute("UPDATE jobs SET " + ",".join(f"{k}=?" for k in fields) + " WHERE id=?", (*values, identifier))
 
     def unfinished_jobs(self, profile):
-        return self.rows("SELECT * FROM jobs WHERE profile=? AND state NOT IN ('done','superseded') ORDER BY rowid", (profile,))
+        return self.rows("SELECT id,kind,state,error,cursor,batch,strftime('%d/%m/%Y %H:%M',created,'localtime') AS created "
+                         "FROM jobs WHERE profile=? AND state NOT IN ('done','superseded') ORDER BY rowid", (profile,))
 
     def delete_job(self, identifier, profile):
         row = self.db.execute("SELECT * FROM jobs WHERE id=? AND profile=?", (identifier, profile)).fetchone()

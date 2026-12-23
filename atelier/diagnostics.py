@@ -50,7 +50,6 @@ def self_test(report_path):
         analysis_job,
         export_job,
         run_job,
-        training_jobs,
         training_update_job,
     )
     from .store import Store
@@ -99,7 +98,7 @@ def self_test(report_path):
         with Image.open(path) as image:
             Image.fromarray(np.clip(np.asarray(image, dtype=np.float32) * 1.05, 0, 255).astype(np.uint8)).save(target)
         kept.append(str(target))
-    execute(training_jobs(store, profile, [
+    execute(training_update_job(store, profile, [
         {"name": "Diagnostic A", "rush": rush[:6], "kept": kept[:3]},
         {"name": "Diagnostic B", "rush": rush[6:], "kept": kept[3:]},
     ]))
